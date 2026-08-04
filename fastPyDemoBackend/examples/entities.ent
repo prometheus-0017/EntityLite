@@ -1,0 +1,26 @@
+# 示例实体定义文件
+# 包含类定义和实体实例
+
+# 基础类定义
+class Person:
+    name: str
+    age: int
+    email: str
+
+# 派生类定义
+class Employee(Person):
+    employee_id: str
+    department: str
+    salary: float
+
+class Manager(Employee):
+    team_size: int
+    level: str
+
+# 实体实例
+alice = Person(name='Alice', age=30, email='alice@example.com')
+bob = Person(name='Bob', age=25, email='bob@example.com')
+charlie = Employee(name='Charlie', age=35, email='charlie@example.com', employee_id='E001', department='Engineering', salary=80000.0)
+diana = Employee(name='Diana', age=28, email='diana@example.com', employee_id='E002', department='Marketing', salary=65000.0)
+eve = Manager(name='Eve', age=40, email='eve@example.com', employee_id='M001', department='Engineering', salary=120000.0, team_size=10, level='Senior')
+frank = Manager(name='Frank', age=45, email='frank@example.com', employee_id='M002', department='Sales', salary=110000.0, team_size=8, level='Junior')

@@ -1,0 +1,51 @@
+# 无实例模型的实体定义文件
+# 面向对象意义的"实例"在这里表现为 class 的派生
+
+# 基础类定义
+class Person:
+    pk: id
+    id: str
+    name: str
+    age: int
+    email: str
+
+class Employee(Person):
+    employee_id: str
+    department: str
+    salary: float
+
+# 实体:通过派生 class 表达(而非实例化)
+class Alice(Person):
+    id = 'P001'
+    name = 'Alice'
+    age = 30
+    email = 'alice@example.com'
+
+class Bob(Person):
+    id = 'P002'
+    name = 'Bob'
+    age = 25
+    email = 'bob@example.com'
+
+class Charlie(Employee):
+    id = 'P003'
+    name = 'Charlie'
+    age = 35
+    email = 'charlie@example.com'
+    employee_id = 'E001'
+    department = 'Engineering'
+    salary = 80000.0
+
+class Diana(Employee):
+    id = 'P004'
+    name = 'Diana'
+    age = 28
+    email = 'diana@example.com'
+    employee_id = 'E002'
+    department = 'Marketing'
+    salary = 65000.0
+
+# 引用其他实体:字段类型引用带 pk 的 class,值使用其 pk(id)标识
+class Teacher:
+    subject: str
+    students: list[Person]
