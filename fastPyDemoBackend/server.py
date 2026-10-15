@@ -10,8 +10,11 @@ Provides:
 import asyncio
 import json
 import logging
+import re
 import sys
 import os
+from pathlib import Path
+from urllib.parse import unquote
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -23,7 +26,7 @@ from parser import (
     get_all_ancestors, get_pk_field,
     ClassDef, FieldDef, ParseResult
 )
-from validator import validate
+from validator import validate, validate_all
 
 logging.basicConfig(level=logging.INFO, stream=sys.stderr,
                     format='%(asctime)s [%(levelname)s] %(message)s')
@@ -31,8 +34,12 @@ logger = logging.getLogger("entity-lsp")
 
 # ============ State ============
 
+WORKSPACE_DIR = Path(os.environ.get("ENTITY_WORKSPACE", "./workspace")).resolve()
+
 documents: dict[str, str] = {}
 parse_results: dict[str, ParseResult] = {}
+# URIs loaded from disk as background documents (not opened by the client)
+disk_documents: set[str] = set()
 
 BUILTIN_TYPES = [
     "union", "Union", "null", "Optional", "optional",
@@ -48,8 +55,57 @@ BUILTIN_KEYWORDS = [
 
 # ============ Multi-file Support ============
 
+def _canonical_uri(uri: str) -> str:
+    """Canonicalize a file URI to Monaco's form (lowercase drive, %3A-encoded colon)."""
+    if not uri.startswith("file:///"):
+        return uri
+    path = unquote(uri[len("file:///"):])
+    if len(path) >= 2 and path[1] == ":":
+        path = path[0].lower() + path[1:]
+    return "file:///" + path.replace(":", "%3A")
+
+
+def _uri_to_path(uri: str) -> str:
+    """Convert a file URI to a plain filesystem path."""
+    if uri.startswith("file:///"):
+        return unquote(uri[len("file:///"):])
+    return uri
+
+
+def _path_to_uri(path: Path) -> str:
+    """Convert an absolute path to a canonical file URI (matches Monaco)."""
+    p = str(path).replace(os.sep, "/").lstrip("/")
+    if len(p) >= 2 and p[1] == ":":
+        p = p[0].lower() + p[1:]
+    return "file:///" + p.replace(":", "%3A")
+
+
+def load_workspace_documents():
+    """Load all .ent files in the workspace as background documents.
+
+    All workspace files participate in cross-file validation and completion
+    even when not opened in an editor (one shared namespace, no imports).
+    """
+    if not WORKSPACE_DIR.exists():
+        return
+    count = 0
+    for f in sorted(WORKSPACE_DIR.rglob("*.ent")):
+        if not f.is_file():
+            continue
+        uri = _path_to_uri(f)
+        if uri not in documents:
+            try:
+                documents[uri] = f.read_text(encoding="utf-8")
+                disk_documents.add(uri)
+                count += 1
+            except OSError as e:
+                logger.warning(f"Failed to read {f}: {e}")
+    if count:
+        logger.info(f"Loaded {count} workspace document(s) from {WORKSPACE_DIR}")
+
+
 def get_all_classes():
-    """Get merged classes from all open documents."""
+    """Get merged classes from all documents (open buffers + workspace files)."""
     all_classes = {}
     for uri, result in parse_results.items():
         for name, cls in result.classes.items():
@@ -81,30 +137,41 @@ def make_notification(method, params):
     return json.dumps({"jsonrpc": "2.0", "method": method, "params": params})
 
 
-def publish_diagnostics(ws_sync, uri):
-    """Parse, validate, and send diagnostics for a document."""
-    source = documents.get(uri, "")
-    result = parse_source(source)
-    parse_results[uri] = result
+def _uri_to_source(uri: str) -> str:
+    """Convert a file URI to a source file path for tracking."""
+    return _uri_to_path(uri)
 
-    diagnostics = validate(result)
-    lsp_diagnostics = []
-    for d in diagnostics:
-        lsp_diagnostics.append({
-            "range": {
-                "start": {"line": max(0, d.line - 1), "character": d.col},
-                "end": {"line": max(0, d.end_line - 1), "character": max(d.end_col, d.col + 1)},
-            },
-            "message": d.message,
-            "severity": d.severity,
-            "source": d.source,
-        })
 
-    msg = make_notification("textDocument/publishDiagnostics", {
-        "uri": uri,
-        "diagnostics": lsp_diagnostics,
-    })
-    return msg
+def publish_all_diagnostics() -> list[str]:
+    """Parse, validate across all files, and send diagnostics for every document."""
+    # Re-parse all documents with source_file tracking
+    for uri, source in documents.items():
+        source_file = _uri_to_source(uri)
+        result = parse_source(source, source_file=source_file)
+        parse_results[uri] = result
+
+    # Cross-file validation
+    all_diags = validate_all(parse_results)
+
+    msgs = []
+    for uri in list(documents.keys()):
+        diags = all_diags.get(uri, [])
+        lsp_diagnostics = []
+        for d in diags:
+            lsp_diagnostics.append({
+                "range": {
+                    "start": {"line": max(0, d.line - 1), "character": d.col},
+                    "end": {"line": max(0, d.end_line - 1), "character": max(d.end_col, d.col + 1)},
+                },
+                "message": d.message,
+                "severity": d.severity,
+                "source": d.source,
+            })
+        msgs.append(make_notification("textDocument/publishDiagnostics", {
+            "uri": uri,
+            "diagnostics": lsp_diagnostics,
+        }))
+    return msgs
 
 
 def is_inside_class_body(source, line_0based):
@@ -165,6 +232,8 @@ def _collect_pk_values(ref_class: str, pk_name: str, classes: dict, dag: dict) -
 
 
 def handle_initialize(msg_id, params):
+    # Load all workspace files into the shared namespace on startup
+    load_workspace_documents()
     return make_response(msg_id, {
         "capabilities": {
             "textDocumentSync": 1,  # Full sync
@@ -187,7 +256,7 @@ def handle_completion(msg_id, params):
     char_0 = pos.get("character")
     source = documents.get(uri, "")
     # Always re-parse to get fresh results
-    result = parse_source(source)
+    result = parse_source(source, source_file=_uri_to_source(uri))
     parse_results[uri] = result
 
     items = []
@@ -400,7 +469,7 @@ def handle_complete_fields(msg_id, params):
     logger.info(f"completeFields: source preview={source[:200]!r}")
 
     # Always re-parse the current source to avoid stale cache issues
-    result = parse_source(source)
+    result = parse_source(source, source_file=_uri_to_source(uri))
     parse_results[uri] = result
 
     logger.info(f"completeFields: source full={source!r}")
@@ -481,7 +550,7 @@ def handle_rename(msg_id, params):
     rename_derived = params.get("renameDerived", False)
 
     source = documents.get(uri, "")
-    result = parse_source(source)
+    result = parse_source(source, source_file=_uri_to_source(uri))
     parse_results[uri] = result
 
     global_dag, global_classes = get_global_dag()
@@ -541,7 +610,7 @@ def handle_rename_info(msg_id, params):
     symbol_name = params.get("symbolName", "")
 
     source = documents.get(uri, "")
-    result = parse_source(source)
+    result = parse_source(source, source_file=_uri_to_source(uri))
     parse_results[uri] = result
     global_dag, global_classes = get_global_dag()
 
@@ -581,6 +650,11 @@ def handle_jsonrpc_message(message_str: str) -> list[str]:
     msg_id = msg.get("id")
     params = msg.get("params", {})
 
+    # Canonicalize document URIs (Monaco form) so all handlers share dict keys
+    td = params.get("textDocument")
+    if isinstance(td, dict) and "uri" in td:
+        td["uri"] = _canonical_uri(td["uri"])
+
     logger.info(f"Received: method={method}, id={msg_id}")
 
     # --- Requests ---
@@ -617,7 +691,8 @@ def handle_jsonrpc_message(message_str: str) -> list[str]:
             td = params.get("textDocument", {})
             uri = td.get("uri", "")
             documents[uri] = td.get("text", "")
-            return [publish_diagnostics(None, uri)]
+            disk_documents.discard(uri)
+            return publish_all_diagnostics()
 
         elif method == "textDocument/didChange":
             uri = params.get("textDocument", {}).get("uri", "")
@@ -625,16 +700,27 @@ def handle_jsonrpc_message(message_str: str) -> list[str]:
             if changes:
                 documents[uri] = changes[-1].get("text", "")
             logger.info(f"didChange: uri={uri}, source_len={len(documents.get(uri, ''))}")
-            return [publish_diagnostics(None, uri)]
+            return publish_all_diagnostics()
 
         elif method == "textDocument/didClose":
             uri = params.get("textDocument", {}).get("uri", "")
             documents.pop(uri, None)
             parse_results.pop(uri, None)
-            return [make_notification("textDocument/publishDiagnostics", {
+            # Restore the disk version as a background document if it exists
+            disk_path = Path(str(WORKSPACE_DIR) + uri[len("file:///"):].replace("/", os.sep))
+            if disk_path.is_file():
+                try:
+                    documents[uri] = disk_path.read_text(encoding="utf-8")
+                    disk_documents.add(uri)
+                except OSError:
+                    pass
+            msgs = publish_all_diagnostics()
+            # Also clear diagnostics for the closed file
+            msgs.append(make_notification("textDocument/publishDiagnostics", {
                 "uri": uri,
                 "diagnostics": [],
-            })]
+            }))
+            return msgs
 
         elif method == "exit":
             logger.info("Exit notification received")

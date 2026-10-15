@@ -92,6 +92,7 @@ class ClassDef:
     pk_field: Opt[str] = None
     pk_line: int = 0
     pk_col: int = 0
+    source_file: str = ""
 
 
 @dataclass
@@ -190,10 +191,10 @@ def parse_source(source: str, source_file: str = "") -> ParseResult:
 
     for node in tree.children:
         if node.type == "classdef":
-            _extract_class(node, result)
+            _extract_class(node, result, source_file)
         # Also handle error_node that might contain partial class defs
         elif node.type == "error_node":
-            _try_extract_partial_class(node, source, result)
+            _try_extract_partial_class(node, source, result, source_file)
         # Parse entity instances at module level (expr_stmt)
         elif node.type == "expr_stmt":
             _try_extract_instance(node, result, source_file)
@@ -205,7 +206,7 @@ def parse_source(source: str, source_file: str = "") -> ParseResult:
     return result
 
 
-def _extract_class(node, result: ParseResult):
+def _extract_class(node, result: ParseResult, source_file: str = ""):
     """Extract class definition from a parso classdef node."""
     class_name = node.name.value
     start_line = node.start_pos[0]
@@ -220,6 +221,7 @@ def _extract_class(node, result: ParseResult):
         bases=bases,
         line=start_line,
         end_line=end_line,
+        source_file=source_file,
     )
 
     # Extract fields from suite (body)
@@ -359,7 +361,7 @@ def _infer_type_from_value_text(value_text: str) -> TypeInfo:
     return TypeInfo(raw="Any", kind="simple")
 
 
-def _try_extract_partial_class(error_node, source: str, result: ParseResult):
+def _try_extract_partial_class(error_node, source: str, result: ParseResult, source_file: str = ""):
     """Try to extract a partial class definition from an error_node."""
     # Look for class keyword pattern in the error node's text
     code = error_node.get_code()
@@ -379,6 +381,7 @@ def _try_extract_partial_class(error_node, source: str, result: ParseResult):
             end_line=end_line,
             body_start_line=start_line + 1,
             body_start_col=4,
+            source_file=source_file,
         )
         result.classes[class_name] = class_def
 

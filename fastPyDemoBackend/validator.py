@@ -31,6 +31,7 @@ class Diagnostic:
     message: str
     severity: int = 1   # 1=Error, 2=Warning, 3=Info, 4=Hint
     source: str = "entity-validator"
+    uri: str = ""       # target document URI (set during cross-file validation)
 
 
 def validate(parse_result: ParseResult) -> list[Diagnostic]:
@@ -69,9 +70,73 @@ def validate(parse_result: ParseResult) -> list[Diagnostic]:
     return diagnostics
 
 
-def _check_circular(classes: dict[str, ClassDef], dag: dict[str, list[str]]) -> list[Diagnostic]:
+def validate_all(parse_results: dict[str, ParseResult]) -> dict[str, list[Diagnostic]]:
+    """Cross-file validation: merge all classes and validate as one namespace.
+
+    Returns diagnostics grouped by source URI. Each diagnostic is routed to the
+    file that defines the class it refers to (via ClassDef.source_file).
+    """
+    # Merge all classes (first-definition-wins)
+    all_classes: dict[str, ClassDef] = {}
+    for uri, result in parse_results.items():
+        for name, cls in result.classes.items():
+            if name not in all_classes:
+                all_classes[name] = cls
+
+    # Map class name -> URI of the file that defines it
+    uri_of: dict[str, str] = {}
+    for name, cls in all_classes.items():
+        for uri, result in parse_results.items():
+            if name in result.classes and (result.classes[name] is cls or not cls.source_file or _uri_to_path(uri) == cls.source_file):
+                uri_of[name] = uri
+                break
+
+    # Build global DAG
+    dag: dict[str, list[str]] = {}
+    for name, cls in all_classes.items():
+        dag[name] = [b for b in cls.bases if b in all_classes]
+
+    result: dict[str, list[Diagnostic]] = {uri: [] for uri in parse_results}
+    for uri, parse_result in parse_results.items():
+        for err in parse_result.errors:
+            result[uri].append(Diagnostic(
+                line=err["line"],
+                col=err["col"],
+                end_line=err["line"],
+                end_col=err["col"] + 1,
+                message=err["message"],
+                severity=err.get("severity", 1),
+                uri=uri,
+            ))
+
+    # Run all validation rules against the merged set
+    diagnostics: list[Diagnostic] = []
+    diagnostics.extend(_check_circular(all_classes, dag, uri_of))
+    diagnostics.extend(_check_base_existence(all_classes, dag, uri_of))
+    diagnostics.extend(_check_field_type_compatibility(all_classes, dag, uri_of))
+    diagnostics.extend(_check_leaf_completeness(all_classes, dag, uri_of))
+    diagnostics.extend(_check_pk(all_classes, dag, uri_of))
+
+    for d in diagnostics:
+        target = d.uri if d.uri in result else (next(iter(parse_results)) if parse_results else "")
+        if target:
+            result[target].append(d)
+
+    return result
+
+
+def _uri_to_path(uri: str) -> str:
+    """Convert a file URI to a plain path for comparison with source_file."""
+    if uri.startswith("file:///"):
+        from urllib.parse import unquote
+        return unquote(uri[8:])
+    return uri
+
+
+def _check_circular(classes: dict[str, ClassDef], dag: dict[str, list[str]], uri_of: dict[str, str] = None) -> list[Diagnostic]:
     """Detect circular inheritance."""
     diagnostics = []
+    uri_of = uri_of or {}
     WHITE, GRAY, BLACK = 0, 1, 2
     color = {name: WHITE for name in classes}
 
@@ -93,6 +158,7 @@ def _check_circular(classes: dict[str, ClassDef], dag: dict[str, list[str]]) -> 
                     end_col=len(cls.name) + 6,
                     message=f"Circular inheritance detected: {' -> '.join(cycle)}",
                     severity=1,
+                    uri=uri_of.get(node, ""),
                 ))
                 return True
             if color[base] == WHITE:
@@ -109,9 +175,10 @@ def _check_circular(classes: dict[str, ClassDef], dag: dict[str, list[str]]) -> 
     return diagnostics
 
 
-def _check_base_existence(classes: dict[str, ClassDef], dag: dict[str, list[str]]) -> list[Diagnostic]:
+def _check_base_existence(classes: dict[str, ClassDef], dag: dict[str, list[str]], uri_of: dict[str, str] = None) -> list[Diagnostic]:
     """Check that all base classes are defined."""
     diagnostics = []
+    uri_of = uri_of or {}
     for name, cls in classes.items():
         for base in cls.bases:
             if base not in classes:
@@ -122,13 +189,15 @@ def _check_base_existence(classes: dict[str, ClassDef], dag: dict[str, list[str]
                     end_col=len(f"class {name}({base}):"),
                     message=f"Base class '{base}' is not defined",
                     severity=1,
+                    uri=uri_of.get(name, ""),
                 ))
     return diagnostics
 
 
-def _check_field_type_compatibility(classes: dict[str, ClassDef], dag: dict[str, list[str]]) -> list[Diagnostic]:
+def _check_field_type_compatibility(classes: dict[str, ClassDef], dag: dict[str, list[str]], uri_of: dict[str, str] = None) -> list[Diagnostic]:
     """Check that same-named fields from multiple bases have compatible types."""
     diagnostics = []
+    uri_of = uri_of or {}
 
     for name, cls in classes.items():
         if len(cls.bases) < 2:
@@ -173,13 +242,15 @@ def _check_field_type_compatibility(classes: dict[str, ClassDef], dag: dict[str,
                                 f"vs {types[j]} (from {sources[j][0]})"
                             ),
                             severity=1,
+                            uri=uri_of.get(name, ""),
                         ))
     return diagnostics
 
 
-def _check_leaf_completeness(classes: dict[str, ClassDef], dag: dict[str, list[str]]) -> list[Diagnostic]:
+def _check_leaf_completeness(classes: dict[str, ClassDef], dag: dict[str, list[str]], uri_of: dict[str, str] = None) -> list[Diagnostic]:
     """Leaf classes must implement all inherited fields (no undefined fields)."""
     diagnostics = []
+    uri_of = uri_of or {}
 
     for name, cls in classes.items():
         if not is_leaf_class(name, dag):
@@ -198,6 +269,7 @@ def _check_leaf_completeness(classes: dict[str, ClassDef], dag: dict[str, list[s
                         f"(inherited from ancestor, type: {fdef.type_info})"
                     ),
                     severity=1,
+                    uri=uri_of.get(name, ""),
                 ))
     return diagnostics
 
@@ -210,10 +282,11 @@ def _is_simple_pk_type(type_info: TypeInfo | None) -> bool:
     return type_info.raw in SIMPLE_PK_TYPES or type_info.raw.startswith(("'", '"'))
 
 
-def _check_pk(classes: dict[str, ClassDef], dag: dict[str, list[str]]) -> list[Diagnostic]:
+def _check_pk(classes: dict[str, ClassDef], dag: dict[str, list[str]], uri_of: dict[str, str] = None) -> list[Diagnostic]:
     """Validate pk declarations: target field must exist and be a simple type;
     pk values must be unique among derivations of the declaring class."""
     diagnostics = []
+    uri_of = uri_of or {}
 
     for name, cls in classes.items():
         if not cls.pk_field:
@@ -231,6 +304,7 @@ def _check_pk(classes: dict[str, ClassDef], dag: dict[str, list[str]]) -> list[D
                 end_col=cls.pk_col + len(f"pk: {pk_name}"),
                 message=f"pk field '{pk_name}' does not exist in class '{name}' (own or inherited)",
                 severity=1,
+                uri=uri_of.get(name, ""),
             ))
             continue
 
@@ -245,6 +319,7 @@ def _check_pk(classes: dict[str, ClassDef], dag: dict[str, list[str]]) -> list[D
                     f"({', '.join(sorted(SIMPLE_PK_TYPES))}), got: {fdef.type_info}"
                 ),
                 severity=1,
+                uri=uri_of.get(name, ""),
             ))
             continue
 
@@ -268,6 +343,7 @@ def _check_pk(classes: dict[str, ClassDef], dag: dict[str, list[str]]) -> list[D
                         f"'{other_name}' conflicts with '{seen[value]}' (pk of {name})"
                     ),
                     severity=1,
+                    uri=uri_of.get(other_name, ""),
                 ))
             else:
                 seen[value] = other_name

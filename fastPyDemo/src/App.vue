@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import EntityEditor from './components/EntityEditor.vue'
+import EditorLayout from './components/EditorLayout.vue'
 </script>
 
 <template>
-  <EntityEditor />
+  <EditorLayout />
 </template>
 
 <style>

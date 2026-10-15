@@ -23,3 +23,10 @@ dist-ssr
 *.sln
 *.sw?
 __pycache__
+
+# Entity workspace data
+fastPyDemoBackend/workspace/
+
+# Playwright CLI artifacts
+.playwright-cli/
+.qoder
