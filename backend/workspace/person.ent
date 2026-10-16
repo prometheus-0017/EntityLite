@@ -1,0 +1,6 @@
+class Person:
+    pk: id
+    id: str
+    name: str
+    age: int
+    gender: union['f', 'm']

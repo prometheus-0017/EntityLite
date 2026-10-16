@@ -1,0 +1,13 @@
+class Employee(Person):
+    employee_id: str
+    department: str
+    id
+    name
+    age
+    gender
+
+class Jenny(Person):
+    gender = 'f'
+    age = 12
+    name = 'Jenny'
+    id = 'P001'
