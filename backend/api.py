@@ -13,7 +13,13 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+from node_api import router as graph_router
+from node_store import store
+
 WORKSPACE_DIR = Path(os.environ.get("ENTITY_WORKSPACE", "./workspace")).resolve()
+# Startup rootId: every successor of this node carrying an entity is
+# collected into the entity registry (see NodeStore.rebuild_index).
+ROOT_NODE_ID = os.environ.get("ENTITY_ROOT_NODE", "root")
 
 app = FastAPI(title="Entity Language Workspace API")
 
@@ -54,6 +60,11 @@ def _path_to_uri(path: Path) -> str:
 @app.on_event("startup")
 async def ensure_workspace():
     WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
+    store.initialize(root_id=ROOT_NODE_ID, persist_path=WORKSPACE_DIR / "graph.json")
+    await store.load_or_seed()
+
+
+app.include_router(graph_router)
 
 
 @app.get("/api/files")

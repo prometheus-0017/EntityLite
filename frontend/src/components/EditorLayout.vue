@@ -7,14 +7,21 @@
       <div class="editor-area">
         <div class="toolbar">
           <span class="title">Entity Editor</span>
+          <div class="view-switch">
+            <button :class="['switch-btn', { active: viewMode === 'code' }]" @click="viewMode = 'code'">代码编辑</button>
+            <button :class="['switch-btn', { active: viewMode === 'table' }]" @click="viewMode = 'table'">实体表格</button>
+          </div>
           <span class="hint">Ctrl+I: 补全缺失字段 | F2: 重命名 | Ctrl+S: 保存 | 语言: Python Entity</span>
         </div>
-        <TabBar />
-        <EditorPane />
-        <div v-if="!activeTab" class="empty-state">
-          <div class="empty-title">Entity Language Editor</div>
-          <div class="empty-hint">Open or create a .ent file from the explorer to get started</div>
-        </div>
+        <template v-if="viewMode === 'code'">
+          <TabBar />
+          <EditorPane />
+          <div v-if="!activeTab" class="empty-state">
+            <div class="empty-title">Entity Language Editor</div>
+            <div class="empty-hint">Open or create a .ent file from the explorer to get started</div>
+          </div>
+        </template>
+        <EntityWorkbench v-else />
         <div class="status-bar">
           <span :class="['status-indicator', connected ? 'connected' : 'disconnected']">
             {{ connected ? 'LSP Connected' : 'Disconnected' }}
@@ -27,12 +34,16 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import FileExplorer from './FileExplorer.vue'
 import TabBar from './TabBar.vue'
 import EditorPane from './EditorPane.vue'
+import EntityWorkbench from './graph/EntityWorkbench.vue'
 import { useLSP } from '../composables/useLSP'
 import { useEditorStore } from '../composables/useEditorStore'
+
+// 'code' - file-based entity editor; 'table' - graph table workbench
+const viewMode = ref<'code' | 'table'>('code')
 
 const { connected, connect, disconnect } = useLSP()
 const { activeTab } = useEditorStore()
@@ -99,6 +110,30 @@ onBeforeUnmount(() => {
 .toolbar .hint {
   color: #888;
   font-size: 12px;
+}
+
+.view-switch {
+  display: flex;
+  gap: 2px;
+  background: #252526;
+  border: 1px solid #404040;
+  border-radius: 4px;
+  padding: 2px;
+}
+
+.switch-btn {
+  background: none;
+  border: none;
+  color: #aaa;
+  font-size: 12px;
+  padding: 3px 14px;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.switch-btn.active {
+  background: #007acc;
+  color: white;
 }
 
 .empty-state {
