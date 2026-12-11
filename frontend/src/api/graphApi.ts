@@ -1,9 +1,14 @@
 /**
- * API client for the entity graph workbench (backend /api/graph endpoints).
- * Mirrors the NodeStore RPC surface: getNode / next / buildEntity /
- * dumpEntity / createNode / updateNode / link / unlink, plus the table,
- * audit and CSV helpers built on top.
+ * API client for the entity graph workbench.
+ *
+ * All calls go through the WebSocket JSON-RPC channel (same as LSP),
+ * using the RPC interface the user specified:
+ *   getNode / next / buildEntity / dumpEntity /
+ *   createNode / updateNode / link / unlink
+ * plus the extended table / audit / CSV helpers.
  */
+
+import { useLSP } from '../composables/useLSP'
 
 export interface GraphNode {
   id: string
@@ -103,73 +108,69 @@ export interface ImportReport {
   skipped: number
 }
 
-async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init)
-  if (!res.ok) {
-    let detail = res.statusText
-    try {
-      const body = await res.json()
-      if (body?.detail) detail = typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail)
-    } catch { /* keep statusText */ }
-    throw new Error(detail)
-  }
-  return res.json() as Promise<T>
+function rpc() {
+  return useLSP().sendRequest
 }
 
-function jsonInit(method: string, body: unknown): RequestInit {
-  return {
-    method,
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  }
+function rpcError(err: any): Error {
+  const msg = typeof err === 'string' ? err : (err?.message ?? JSON.stringify(err))
+  return new Error(msg)
 }
 
 // ---------------------------------------------------------------- RPC surface
 export async function getNode(nodeId: string): Promise<GraphNode> {
-  return request(`/api/graph/node/${encodeURIComponent(nodeId)}`)
+  return rpc()('getNode', { nodeId }).catch(rpcError)
 }
 
 export async function getNodeChildren(nodeId: string): Promise<{ node: GraphNode; edge: GraphEdge }[]> {
-  return request(`/api/graph/node/${encodeURIComponent(nodeId)}/children`)
+  return rpc()('next', { nodeId }).catch(rpcError)
 }
 
 export async function createNode(prevNodeId: string, node: Partial<GraphNode> = {}): Promise<GraphNode> {
-  return request('/api/graph/node', jsonInit('POST', { prevNodeId, node }))
+  return rpc()('createNode', { prevNodeId, node }).catch(rpcError)
 }
 
 export async function updateNode(nodeId: string, node: Partial<GraphNode>): Promise<GraphNode> {
-  return request(`/api/graph/node/${encodeURIComponent(nodeId)}`, jsonInit('PUT', { node }))
+  return rpc()('updateNode', { nodeId, node }).catch(rpcError)
 }
 
 export async function link(idFrom: string, idTo: string): Promise<GraphEdge> {
-  return request('/api/graph/link', jsonInit('POST', { idFrom, idTo }))
+  return rpc()('link', { idFrom, idTo }).catch(rpcError)
 }
 
 export async function unlink(edgeId: string): Promise<{ ok: boolean }> {
-  return request(`/api/graph/link/${encodeURIComponent(edgeId)}`, { method: 'DELETE' })
+  return rpc()('unlink', { edgeId }).catch(rpcError)
 }
 
 export async function buildEntity(entity: string): Promise<EntityInfo> {
-  return request('/api/graph/entity/build', jsonInit('POST', { entity }))
+  return rpc()('buildEntity', { entity }).catch(rpcError)
 }
 
 export async function dumpEntity(entity: EntityInfo): Promise<string> {
-  const res = await request<{ source: string }>('/api/graph/entity/dump', jsonInit('POST', { entity }))
+  const res = await rpc()('dumpEntity', { entity }).catch(rpcError)
   return res.source
 }
 
 // ------------------------------------------------------------ registry / audit
 export async function getTree(): Promise<TreeNode> {
-  return request('/api/graph/tree')
+  return rpc()('getTree', {}).catch(rpcError)
+}
+
+export async function getRegistry(): Promise<Record<string, string>> {
+  return rpc()('getRegistry', {}).catch(rpcError)
+}
+
+export async function setRoot(rootId: string): Promise<{ rootId: string; indexed: number }> {
+  return rpc()('setRoot', { rootId }).catch(rpcError)
 }
 
 export async function auditNode(nodeId: string): Promise<AuditResult> {
-  return request(`/api/graph/audit/${encodeURIComponent(nodeId)}`, { method: 'POST' })
+  return rpc()('audit', { nodeId }).catch(rpcError)
 }
 
 // -------------------------------------------------------------------- table
 export async function getTable(nodeId: string): Promise<TableModel> {
-  return request(`/api/graph/table/${encodeURIComponent(nodeId)}`)
+  return rpc()('getTable', { nodeId }).catch(rpcError)
 }
 
 export async function updateCell(
@@ -178,30 +179,25 @@ export async function updateCell(
   column: string,
   value: string,
 ): Promise<{ ok: boolean; rowNodeId: string; className: string; entity: string }> {
-  return request(`/api/graph/table/${encodeURIComponent(nodeId)}/cell`, jsonInit('PUT', { rowNodeId, column, value }))
+  return rpc()('updateCell', { nodeId, rowNodeId, column, value }).catch(rpcError)
 }
 
 export async function createRow(
   nodeId: string,
   initial?: Record<string, string>,
 ): Promise<{ nodeId: string; className: string; entity: string }> {
-  return request(`/api/graph/table/${encodeURIComponent(nodeId)}/rows`, jsonInit('POST', { initial: initial ?? null }))
+  return rpc()('createRow', { nodeId, initial: initial ?? null }).catch(rpcError)
 }
 
 export async function saveTable(nodeId: string): Promise<{ ok: boolean }> {
-  return request(`/api/graph/table/${encodeURIComponent(nodeId)}/save`, { method: 'POST' })
+  return rpc()('saveTable', { nodeId }).catch(rpcError)
 }
 
 export async function exportCsv(nodeId: string): Promise<string> {
-  const res = await fetch(`/api/graph/table/${encodeURIComponent(nodeId)}/export.csv`)
-  if (!res.ok) throw new Error(`Failed to export CSV: ${res.statusText}`)
-  return res.text()
+  const res = await rpc()('exportCsv', { nodeId }).catch(rpcError)
+  return res.csv
 }
 
 export async function importCsv(nodeId: string, content: string): Promise<ImportReport> {
-  return request(`/api/graph/table/${encodeURIComponent(nodeId)}/import.csv`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'text/csv; charset=utf-8' },
-    body: content,
-  })
+  return rpc()('importCsv', { nodeId, content }).catch(rpcError)
 }

@@ -27,6 +27,7 @@ from parser import (
     ClassDef, FieldDef, ParseResult
 )
 from validator import validate, validate_all
+from node_store import store as node_store
 
 logging.basicConfig(level=logging.INFO, stream=sys.stderr,
                     format='%(asctime)s [%(levelname)s] %(message)s')
@@ -35,6 +36,12 @@ logger = logging.getLogger("entity-lsp")
 # ============ State ============
 
 WORKSPACE_DIR = Path(os.environ.get("ENTITY_WORKSPACE", "./workspace")).resolve()
+
+# Initialize node store (sync parts)
+node_store.initialize(
+    root_id=os.environ.get("ENTITY_ROOT_NODE", "root"),
+    persist_path=WORKSPACE_DIR / "graph.json"
+)
 
 documents: dict[str, str] = {}
 parse_results: dict[str, ParseResult] = {}
@@ -231,14 +238,17 @@ def _collect_pk_values(ref_class: str, pk_name: str, classes: dict, dag: dict) -
     return candidates
 
 
-def handle_initialize(msg_id, params):
+async def handle_initialize(msg_id, params):
     # Load all workspace files into the shared namespace on startup
     load_workspace_documents()
+    # Initialize node store (async: load or seed graph data)
+    await node_store.load_or_seed()
+    logger.info(f"Node store initialized: root={node_store.root_id}, registry={len(node_store._registry)} entries")
     return make_response(msg_id, {
         "capabilities": {
             "textDocumentSync": 1,  # Full sync
             "completionProvider": {
-                "triggerCharacters": [".", ":", "[", "(", "=", "'", "\"", ","],
+                "triggerCharacters": [".", ":", "[", "(", "=", "'", '"', ","],
                 "resolveProvider": False,
             },
         },
@@ -633,9 +643,105 @@ def handle_rename_info(msg_id, params):
     return make_response(msg_id, {"hasBases": has_bases, "hasDerived": has_derived})
 
 
+# ============ Graph RPC Methods ============
+
+# Methods that belong to the graph RPC API (exposed via the same WebSocket)
+GRAPH_RPC_METHODS = {
+    "getNode", "next", "buildEntity", "dumpEntity",
+    "createNode", "updateNode", "link", "unlink",
+    "getTable", "updateCell", "createRow", "saveTable",
+    "exportCsv", "importCsv", "audit", "getTree",
+    "getRegistry", "setRoot",
+}
+
+
+async def handle_graph_rpc(method: str, msg_id, params: dict) -> str:
+    """Handle graph RPC methods (getNode, next, buildEntity, etc.).
+
+    These are the RPC methods the user specified, exposed via the same
+    WebSocket JSON-RPC channel as the LSP methods.
+    """
+    try:
+        if method == "getNode":
+            result = await node_store.get_node(params["nodeId"])
+        elif method == "next":
+            pairs = await node_store.next(params["nodeId"])
+            result = [{"node": n, "edge": e} for n, e in pairs]
+        elif method == "buildEntity":
+            result = await node_store.build_entity(params["entity"])
+        elif method == "dumpEntity":
+            result = {"source": await node_store.dump_entity(params["entity"])}
+        elif method == "createNode":
+            result = await node_store.create_node(
+                params["prevNodeId"],
+                params.get("node") or params.get("data") or {}
+            )
+        elif method == "updateNode":
+            result = await node_store.update_node(
+                params["nodeId"],
+                params.get("node") or params.get("data") or {}
+            )
+        elif method == "link":
+            await node_store.link(params["idFrom"], params["idTo"])
+            result = {"ok": True}
+        elif method == "unlink":
+            await node_store.unlink(params["edgeId"])
+            result = {"ok": True}
+        # --- Extended methods (table, audit, CSV, etc.) ---
+        elif method == "getTable":
+            result = await node_store.get_table(params["nodeId"])
+        elif method == "updateCell":
+            res = await node_store.update_cell(
+                params["nodeId"],
+                params["rowNodeId"],
+                params["column"],
+                params["value"]
+            )
+            result = {"ok": True, **res}
+        elif method == "createRow":
+            result = await node_store.create_row(
+                params["nodeId"],
+                params.get("initial")
+            )
+        elif method == "saveTable":
+            await node_store.get_table(params["nodeId"])  # validate
+            await node_store.persist()
+            result = {"ok": True}
+        elif method == "exportCsv":
+            result = {"csv": await node_store.export_csv(params["nodeId"])}
+        elif method == "importCsv":
+            result = await node_store.import_csv(
+                params["nodeId"],
+                params["content"]
+            )
+            await node_store.persist()
+        elif method == "audit":
+            result = await node_store.audit_node(params["nodeId"])
+            await node_store.persist()
+        elif method == "getTree":
+            result = node_store.get_tree()
+        elif method == "getRegistry":
+            result = node_store.registry_snapshot()
+        elif method == "setRoot":
+            info = await node_store.rebuild_index(params["rootId"])
+            await node_store.persist()
+            result = info
+        else:
+            return make_error_response(msg_id, -32601, f"Method not found: {method}")
+
+        return make_response(msg_id, result)
+
+    except KeyError as e:
+        logger.warning(f"Graph RPC {method} error: not found {e}")
+        return make_error_response(msg_id, -32602, f"Not found: {e}")
+    except Exception as e:
+        logger.warning(f"Graph RPC {method} error: {e}")
+        return make_error_response(msg_id, -32603, str(e))
+
+
 # ============ Message Router ============
 
-def handle_jsonrpc_message(message_str: str) -> list[str]:
+async def handle_jsonrpc_message(message_str: str) -> list[str]:
     """Route incoming JSON-RPC messages and return response strings.
 
     The caller is responsible for sending the returned messages via WebSocket.
@@ -659,8 +765,12 @@ def handle_jsonrpc_message(message_str: str) -> list[str]:
 
     # --- Requests ---
     if msg_id is not None:
-        if method == "initialize":
-            return [handle_initialize(msg_id, params)]
+        # Graph RPC methods (getNode, next, buildEntity, etc.)
+        if method in GRAPH_RPC_METHODS:
+            return [await handle_graph_rpc(method, msg_id, params)]
+
+        elif method == "initialize":
+            return [await handle_initialize(msg_id, params)]
 
         elif method == "textDocument/completion":
             return [handle_completion(msg_id, params)]
@@ -738,7 +848,7 @@ async def handler(websocket):
     logger.info(f"Client connected: {websocket.remote_address}")
     try:
         async for message in websocket:
-            responses = handle_jsonrpc_message(message)
+            responses = await handle_jsonrpc_message(message)
             for resp in responses:
                 await websocket.send(resp)
     except websockets.exceptions.ConnectionClosed:

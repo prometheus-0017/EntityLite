@@ -38,7 +38,7 @@
     </div>
     <div class="editor-footer">
       <span v-if="message">{{ message }}</span>
-      <span v-else>编辑本节点实体定义;「完成并审计」会保存代码,并根据 base class 用 link/unlink 将本节点挂到正确位置</span>
+      <span v-else>Ctrl+I: 补全缺失字段 | F2: 重命名 | Ctrl+S: 保存并审计 | 语言: Python Entity</span>
     </div>
   </div>
 </template>
@@ -47,7 +47,15 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import * as monaco from 'monaco-editor'
 import { auditNode, buildEntity, getNode, updateNode } from '../../api/graphApi'
+import { useMonacoLSP } from '../../composables/useMonacoLSP'
 import type { AuditResult } from '../../api/graphApi'
+
+const self = globalThis as any
+self.MonacoEnvironment = {
+  getWorker(_: string, _label: string) {
+    return new Worker(new URL('monaco-editor/esm/vs/editor/editor.worker.js', import.meta.url), { type: 'module' })
+  },
+}
 
 const props = defineProps<{
   nodeId: string
@@ -66,17 +74,32 @@ const message = ref('')
 const error = ref('')
 const auditResult = ref<AuditResult | null>(null)
 
+const {
+  registerCompletionProvider,
+  registerCtrlI,
+  registerF2,
+  registerCtrlS,
+  setupLSPSync,
+  applyDiagnosticsToModel,
+  subscribeDiagnostics,
+} = useMonacoLSP()
+
 let editor: monaco.editor.IStandaloneCodeEditor | null = null
 let model: monaco.editor.ITextModel | null = null
 let savedValue = ''
-let contentListener: monaco.IDisposable | null = null
+const versionMap = new Map<string, number>()
+let lspSync: ReturnType<typeof setupLSPSync> | null = null
+
+function getNodeUri(): string {
+  return `node://graph/${props.nodeId}`
+}
 
 async function loadNode() {
   const node = await getNode(props.nodeId)
   const value = node.extra?.entity ?? ''
   savedValue = value
   dirty.value = false
-  const uri = monaco.Uri.parse(`node://graph/${props.nodeId}`)
+  const uri = monaco.Uri.parse(getNodeUri())
   const existing = monaco.editor.getModel(uri)
   model = existing ?? monaco.editor.createModel(value, 'python', uri)
   if (existing) existing.setValue(value)
@@ -86,18 +109,42 @@ async function loadNode() {
     editor = monaco.editor.create(editorHost.value, {
       model,
       theme: 'vs-dark',
-      minimap: { enabled: false },
       automaticLayout: true,
       tabSize: 4,
       insertSpaces: true,
+      wordBasedSuggestions: 'off',
     })
+
+    // Setup LSP document sync
+    lspSync = setupLSPSync(editor, getNodeUri, versionMap)
+
+    // Content change → LSP didChange + dirty tracking
+    editor.onDidChangeModelContent(() => {
+      const current = model?.getValue() ?? ''
+      dirty.value = current !== savedValue
+      lspSync?.sendDidChange()
+    })
+
+    // Handle diagnostics from LSP
+    subscribeDiagnostics((uri, diagnostics) => {
+      if (uri === getNodeUri() && model) {
+        applyDiagnosticsToModel(model, diagnostics)
+      }
+    })
+
+    // Register LSP features
+    registerCompletionProvider()
+    registerCtrlI(editor)
+    registerF2(editor)
+    registerCtrlS(editor, saveAndAudit)
+
+    // Send didOpen to LSP
+    lspSync.sendDidOpen()
   } else if (editor) {
     editor.setModel(model)
+    lspSync = setupLSPSync(editor, getNodeUri, versionMap)
+    lspSync.sendDidOpen()
   }
-  contentListener = model.onDidChangeContent(() => {
-    const current = model?.getValue() ?? ''
-    dirty.value = current !== savedValue
-  })
 }
 
 function refreshParseInfo(value: string) {
@@ -140,7 +187,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-  contentListener?.dispose()
+  lspSync?.sendDidCloseAll()
   editor?.dispose()
   model?.dispose()
   editor = null
